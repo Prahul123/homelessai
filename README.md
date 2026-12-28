@@ -2,7 +2,7 @@
 
 A lightweight web app that lets you send a single prompt to **ChatGPT, Claude, Gemini, and DeepSeek** simultaneously and compare their responses in clean, full-width collapsible rows.
 
-**Live App:** https://homlesssai.streamlit.app
+**Live App:** https://homelessai.streamlit.app/
 
 ## ✨ Features
 - **Parallel Responses:** Sends your prompt to all selected AI models at the same time using Python `asyncio`.
