@@ -4,22 +4,26 @@ import streamlit as st
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
-# Load your OPENROUTER_API_KEY from .env
+# Load your OPENROUTER_API_KEY from .env (for local runs)
 load_dotenv()
 
 st.set_page_config(page_title="homelessai", page_icon="🐼", layout="wide")
 st.title("🐼 homelessai")
 st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously in one place.")
 
-# Initialize OpenRouter client
-api_key = os.getenv("OPENROUTER_API_KEY") or st.secrets.get("OPENROUTER_API_KEY")
+# Read key from .env locally or Streamlit Secrets in the cloud
+api_key = os.getenv("OPENROUTER_API_KEY")
+if not api_key:
+    try:
+        api_key = st.secrets.get("OPENROUTER_API_KEY")
+    except Exception:
+        api_key = None
 
 client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=api_key,
 )
 
-# Keep the exact working model IDs from your app.py
 MODELS = {
     "ChatGPT": "openai/gpt-4o-mini",
     "Claude": "anthropic/claude-haiku-5.5",
@@ -36,8 +40,8 @@ with st.sidebar:
         options=list(MODELS.keys()),
         default=list(MODELS.keys()),
     )
-    if not os.getenv("OPENROUTER_API_KEY"):
-        st.error("OPENROUTER_API_KEY not found in .env!")
+    if not api_key:
+        st.error("OPENROUTER_API_KEY not found in .env or Streamlit Secrets!")
 
 async def ask_model(name: str, model_id: str, prompt: str, max_tok: int):
     try:
@@ -62,12 +66,12 @@ if st.button("🚀 Ask All Models", type="primary"):
         st.warning("Please enter a prompt first.")
     elif not selected_models:
         st.warning("Select at least one model in the sidebar.")
+    elif not api_key:
+        st.error("Add your OPENROUTER_API_KEY first.")
     else:
         with st.spinner(f"Querying {len(selected_models)} AI models simultaneously..."):
             results = asyncio.run(ask_all(prompt, selected_models, max_tokens))
 
-        # Display in a 2-column grid
-        col1, col2 = st.columns(2)
         # Display in 4 full-width collapsible rows
         for name, reply in results:
             with st.expander(f"🤖 {name}", expanded=True):
