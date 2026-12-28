@@ -7,9 +7,8 @@ from openai import AsyncOpenAI
 # Load your OPENROUTER_API_KEY from .env
 load_dotenv()
 
-st.set_page_config(page_title="Multi-AI Comparator", page_icon="🤖", layout="wide")
-
-st.title("🤖 Multi-AI Comparison Tool")
+st.set_page_config(page_title="homelessai", page_icon="🐼", layout="wide")
+st.title("🐼 homelessai")
 st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously in one place.")
 
 # Initialize OpenRouter client
