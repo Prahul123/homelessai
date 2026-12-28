@@ -13,9 +13,11 @@ st.title("🤖 Multi-AI Comparison Tool")
 st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously in one place.")
 
 # Initialize OpenRouter client
+api_key = os.getenv("OPENROUTER_API_KEY") or st.secrets.get("OPENROUTER_API_KEY")
+
 client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
-    api_key=os.getenv("OPENROUTER_API_KEY"),
+    api_key=api_key,
 )
 
 # Keep the exact working model IDs from your app.py
