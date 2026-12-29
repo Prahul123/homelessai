@@ -121,7 +121,8 @@ def edit_or_merge_images(prompt_text: str, uploaded_files: list, key: str, model
         "Content-Type": "application/json",
     }
 
-    content = [{"type": "text", "text": prompt_text}]
+    # Resize any uploaded photos to keep payloads fast and under size limits
+    encoded_refs = []
     if uploaded_files:
         for f in uploaded_files:
             img = Image.open(f).convert("RGB")
@@ -129,19 +130,47 @@ def edit_or_merge_images(prompt_text: str, uploaded_files: list, key: str, model
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=85)
             b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-            content.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-            })
+            encoded_refs.append(f"data:image/jpeg;base64,{b64}")
 
+    # Route 1: Multimodal chat models (Gemini) -> /api/v1/chat/completions
+    if model_id.startswith("google/"):
+        content = [{"type": "text", "text": prompt_text}]
+        for data_url in encoded_refs:
+            content.append({"type": "image_url", "image_url": {"url": data_url}})
+
+        payload = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": content}],
+            "modalities": ["image", "text"],
+        }
+        resp = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=90,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"OpenRouter {resp.status_code}: {resp.text}")
+
+        message = resp.json()["choices"][0]["message"]
+        images = message.get("images") or []
+        if images:
+            img_url = images[0]["image_url"]["url"]
+            if img_url.startswith("data:"):
+                return base64.b64decode(img_url.split(",", 1)[1])
+            return requests.get(img_url, timeout=60).content
+        raise RuntimeError(f"Model returned text instead of an image: {message.get('content', '')[:300]}")
+
+    # Route 2: Dedicated image models (Muse, Seedream) -> /api/v1/images
     payload = {
         "model": model_id,
-        "messages": [{"role": "user", "content": content}],
-        "modalities": ["image", "text"],
+        "prompt": prompt_text,
     }
+    if encoded_refs:
+        payload["input_references"] = encoded_refs
 
     resp = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
+        "https://openrouter.ai/api/v1/images",
         headers=headers,
         json=payload,
         timeout=90,
@@ -149,18 +178,10 @@ def edit_or_merge_images(prompt_text: str, uploaded_files: list, key: str, model
     if not resp.ok:
         raise RuntimeError(f"OpenRouter {resp.status_code}: {resp.text}")
 
-    data = resp.json()
-    message = data["choices"][0]["message"]
-
-    # Extract image from OpenRouter's response
-    images = message.get("images") or []
-    if images:
-        img_url = images[0]["image_url"]["url"]
-        if img_url.startswith("data:"):
-            return base64.b64decode(img_url.split(",", 1)[1])
-        return requests.get(img_url, timeout=60).content
-
-    raise RuntimeError(f"Model returned text instead of an image: {message.get('content', '')[:300]}")
+    item = resp.json()["data"][0]
+    if "url" in item:
+        return requests.get(item["url"], timeout=60).content
+    return base64.b64decode(item["b64_json"])
 def apply_pdf_edits(pdf_bytes: bytes, instructions: str, llm_client: OpenAI, model_id: str) -> bytes:
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     preview = "\n".join([f"--- Page {i + 1} ---\n{page.get_text()}" for i, page in enumerate(doc)])
