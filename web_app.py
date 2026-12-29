@@ -505,65 +505,93 @@ with tab_chat:
             st.rerun()
 
 with tab_image:
-    st.subheader("🎨 Generate an Image (Free via Pollinations)")
+    st.subheader("🎨 AI Image Generator")
+    st.caption("Powered by Pollinations AI (`gen.pollinations.ai`) using your `POLLINATIONS_API_KEY`.")
+
+    col1, col2, col3 = st.columns([2, 1, 1])
+    with col1:
+        img_model = st.selectbox(
+            "Image model",
+            options=[
+                "black-forest-labs/flux.1-schnell",
+                "flux",
+            ],
+            index=0,
+        )
+    with col2:
+        aspect = st.selectbox(
+            "Aspect ratio",
+            options=["Square (1024x1024)", "Landscape (1280x720)", "Portrait (720x1280)"],
+            index=0,
+        )
+    with col3:
+        enhance_prompt = st.checkbox("Auto-enhance prompt", value=True)
+
+    size_map = {
+        "Square (1024x1024)": (1024, 1024),
+        "Landscape (1280x720)": (1280, 720),
+        "Portrait (720x1280)": (720, 1280),
+    }
+    width, height = size_map[aspect]
+
     img_prompt = st.text_area(
         "Describe the image you want to create:",
-        placeholder="e.g., A cute panda coding on a laptop in a neon room, digital art",
-        height=90,
+        placeholder="e.g., A futuristic cyberpunk street in India at night, rain reflections, ultra-detailed",
+        height=100,
     )
+
     if st.button("✨ Generate Image", type="primary"):
         if not img_prompt.strip():
             st.warning("Enter an image description first.")
         elif not pollinations_key:
-            st.error("Add POLLINATIONS_API_KEY to Streamlit Secrets (get a free key at enter.pollinations.ai).")
+            st.error("Add `POLLINATIONS_API_KEY` to Streamlit Cloud Settings → Secrets.")
         else:
-            with st.spinner("Generating image..."):
+            final_prompt = img_prompt.strip()
+
+            # Expand short prompts into rich visual descriptions like Gemini does
+            if enhance_prompt and api_key:
+                with st.spinner("Enhancing prompt..."):
+                    try:
+                        enh = sync_client.chat.completions.create(
+                            model="openai/gpt-4o-mini",
+                            messages=[{
+                                "role": "user",
+                                "content": (
+                                    "Rewrite this into one vivid, detailed image-generation prompt "
+                                    "(lighting, composition, style, details). Output ONLY the prompt, nothing else:\n\n"
+                                    f"{final_prompt}"
+                                ),
+                            }],
+                            max_tokens=150,
+                        )
+                        final_prompt = enh.choices[0].message.content.strip()
+                    except Exception:
+                        pass
+
+            with st.spinner("Generating your image..."):
                 try:
-                    encoded = urllib.parse.quote(img_prompt.strip())
-                    url = f"https://gen.pollinations.ai/image/{encoded}"
-                    resp = requests.get(url, headers={"Authorization": f"Bearer {pollinations_key}"}, timeout=60)
+                    encoded = urllib.parse.quote(final_prompt, safe="")
+                    url = (
+                        f"https://gen.pollinations.ai/image/{encoded}"
+                        f"?model={urllib.parse.quote(img_model, safe='')}"
+                        f"&width={width}&height={height}"
+                    )
+                    resp = requests.get(
+                        url,
+                        headers={"Authorization": f"Bearer {pollinations_key}"},
+                        timeout=90,
+                    )
                     if resp.ok and resp.headers.get("content-type", "").startswith("image/"):
-                        st.image(resp.content, caption=img_prompt.strip())
+                        st.image(resp.content, use_container_width=True)
+                        if enhance_prompt:
+                            st.caption(f"**Prompt used:** {final_prompt}")
                         st.download_button(
-                            "📥 Download Image",
+                            label="📥 Download Image",
                             data=resp.content,
                             file_name="homelessai_image.png",
                             mime="image/png",
                         )
                     else:
-                        st.error(f"Image generation failed ({resp.status_code}): {resp.text[:200]}")
+                        st.error(f"Pollinations {resp.status_code}: {resp.text[:300]}")
                 except Exception as e:
                     st.error(f"Image error: {e}")
-
-    st.divider()
-    st.subheader("✂️ Quick Photo Editor (100% Free, No API)")
-    edit_file = st.file_uploader("Upload a photo to edit", type=["png", "jpg", "jpeg", "webp"], key="quick_edit")
-    if edit_file:
-        img = Image.open(edit_file).convert("RGB")
-        col_a, col_b = st.columns(2)
-        with col_a:
-            brightness = st.slider("Brightness", 0.2, 2.0, 1.0, 0.1)
-            contrast = st.slider("Contrast", 0.2, 2.0, 1.0, 0.1)
-            make_bw = st.checkbox("Black & White")
-            apply_blur = st.checkbox("Blur")
-            rotate_deg = st.selectbox("Rotate", [0, 90, 180, 270])
-
-        edited = ImageEnhance.Brightness(img).enhance(brightness)
-        edited = ImageEnhance.Contrast(edited).enhance(contrast)
-        if make_bw:
-            edited = edited.convert("L")
-        if apply_blur:
-            edited = edited.filter(ImageFilter.BLUR)
-        if rotate_deg:
-            edited = edited.rotate(-rotate_deg, expand=True)
-
-        with col_b:
-            st.image(edited, caption="Edited Photo")
-            buf = io.BytesIO()
-            edited.save(buf, format="PNG")
-            st.download_button(
-                "📥 Download Edited Photo",
-                data=buf.getvalue(),
-                file_name="edited_photo.png",
-                mime="image/png",
-            )
