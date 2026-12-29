@@ -113,28 +113,52 @@ def export_chat_markdown(chat_data: dict, include_individual: bool) -> str:
         lines.append("")
     return "\n".join(lines)
 
-
-def edit_or_merge_images(prompt_text: str, uploaded_files: list, key: str, model_id: str) -> dict:
+def edit_or_merge_images(prompt_text: str, uploaded_files: list, key: str, model_id: str) -> bytes:
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
+
+    content = [{"type": "text", "text": prompt_text}]
+    if uploaded_files:
+        for f in uploaded_files:
+            img = Image.open(f).convert("RGB")
+            img.thumbnail((1280, 1280))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            })
+
     payload = {
         "model": model_id,
-        "prompt": prompt_text,
+        "messages": [{"role": "user", "content": content}],
+        "modalities": ["image", "text"],
     }
-    if uploaded_files:
-        refs = []
-        for f in uploaded_files:
-            b64 = base64.b64encode(f.getvalue()).decode("utf-8")
-            refs.append(f"data:{f.type};base64,{b64}")
-        payload["input_references"] = refs
 
-    resp = requests.post("https://openrouter.ai/api/v1/images", headers=headers, json=payload, timeout=90)
-    resp.raise_for_status()
-    return resp.json()
+    resp = requests.post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers=headers,
+        json=payload,
+        timeout=90,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"OpenRouter {resp.status_code}: {resp.text}")
 
+    data = resp.json()
+    message = data["choices"][0]["message"]
 
+    # Extract image from OpenRouter's response
+    images = message.get("images") or []
+    if images:
+        img_url = images[0]["image_url"]["url"]
+        if img_url.startswith("data:"):
+            return base64.b64decode(img_url.split(",", 1)[1])
+        return requests.get(img_url, timeout=60).content
+
+    raise RuntimeError(f"Model returned text instead of an image: {message.get('content', '')[:300]}")
 def apply_pdf_edits(pdf_bytes: bytes, instructions: str, llm_client: OpenAI, model_id: str) -> bytes:
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     preview = "\n".join([f"--- Page {i + 1} ---\n{page.get_text()}" for i, page in enumerate(doc)])
@@ -488,12 +512,7 @@ with tab_image:
         else:
             with st.spinner("Generating / editing image..."):
                 try:
-                    data = edit_or_merge_images(img_instruction, ref_photos, api_key, edit_model)
-                    item = data["data"][0]
-                    if "url" in item:
-                        img_bytes = requests.get(item["url"], timeout=60).content
-                    else:
-                        img_bytes = base64.b64decode(item["b64_json"])
+                    img_bytes = edit_or_merge_images(img_instruction, ref_photos, api_key, edit_model)
                     st.image(img_bytes, caption=img_instruction)
                     st.download_button(
                         label="📥 Download Image",
