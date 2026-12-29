@@ -8,6 +8,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, OpenAI
 from pypdf import PdfReader
+from fpdf import FPDF
 
 load_dotenv()
 
@@ -91,7 +92,17 @@ def export_chat_markdown(chat_data: dict, include_individual: bool) -> str:
         lines.append("")
     return "\n".join(lines)
 
-
+def text_to_pdf_bytes(title: str, text: str) -> bytes:
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 14)
+    pdf.cell(0, 10, title.encode("latin-1", "replace").decode("latin-1"), ln=True)
+    pdf.ln(4)
+    pdf.set_font("Helvetica", "", 11)
+    safe_text = text.encode("latin-1", "replace").decode("latin-1")
+    pdf.multi_cell(0, 7, safe_text)
+    return bytes(pdf.output())
 # --- Multi-Chat State Setup (Backed by JSON file) ---
 if "chats" not in st.session_state:
     st.session_state.chats = load_chats()
