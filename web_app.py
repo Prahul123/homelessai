@@ -2,9 +2,9 @@ import asyncio
 import base64
 import json
 import os
-import urllib.parse
 import uuid
 from pathlib import Path
+import fitz  # PyMuPDF
 import requests
 import streamlit as st
 from dotenv import load_dotenv
@@ -16,7 +16,8 @@ load_dotenv()
 
 st.set_page_config(page_title="homelessai", page_icon="🐼", layout="wide")
 st.title("🐼 homelessai")
-st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously — get one synthesized best answer, export PDFs, and generate images.")
+st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously — synthesize answers, explain with pictures, edit PDFs, and merge/edit photos.")
+
 
 def get_secret(name: str) -> str | None:
     val = os.getenv(name)
@@ -27,8 +28,8 @@ def get_secret(name: str) -> str | None:
             val = None
     return val
 
+
 api_key = get_secret("OPENROUTER_API_KEY")
-pollinations_key = get_secret("POLLINATIONS_API_KEY")
 
 async_client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
@@ -113,6 +114,57 @@ def export_chat_markdown(chat_data: dict, include_individual: bool) -> str:
     return "\n".join(lines)
 
 
+def edit_or_merge_images(prompt_text: str, uploaded_files: list, key: str, model_id: str) -> dict:
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model_id,
+        "prompt": prompt_text,
+    }
+    if uploaded_files:
+        refs = []
+        for f in uploaded_files:
+            b64 = base64.b64encode(f.getvalue()).decode("utf-8")
+            refs.append(f"data:{f.type};base64,{b64}")
+        payload["input_references"] = refs
+
+    resp = requests.post("https://openrouter.ai/api/v1/images", headers=headers, json=payload, timeout=90)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def apply_pdf_edits(pdf_bytes: bytes, instructions: str, llm_client: OpenAI, model_id: str) -> bytes:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    preview = "\n".join([f"--- Page {i + 1} ---\n{page.get_text()}" for i, page in enumerate(doc)])
+
+    edit_prompt = f"""
+You are a PDF editing assistant using PyMuPDF (fitz).
+Here is the current PDF text:
+{preview[:8000]}
+
+User instructions: {instructions}
+
+Write ONLY valid Python code (no markdown fences) that edits the already-open `fitz.Document` variable named `doc` in place.
+Examples of what you can do:
+- Search & replace text by finding rects (`page.search_for(old)`), redacting (`page.add_redact_annot(rect, fill=(1,1,1))`, `page.apply_redactions()`), and inserting new text (`page.insert_text(rect.bl, new_text, fontsize=11)`).
+- Delete pages (`doc.delete_page(index)`).
+- Add headers, notes, or highlights.
+Do NOT call `doc.save()` or `fitz.open()`.
+"""
+    res = llm_client.chat.completions.create(
+        model=model_id,
+        messages=[{"role": "user", "content": edit_prompt}],
+        max_tokens=1500,
+    )
+    code = res.choices[0].message.content.strip()
+    code = code.removeprefix("```python").removeprefix("```").removesuffix("```").strip()
+
+    exec(code, {"fitz": fitz, "doc": doc})
+    return doc.tobytes()
+
+
 # --- Multi-Chat State Setup ---
 if "chats" not in st.session_state:
     st.session_state.chats = load_chats()
@@ -147,6 +199,7 @@ with st.sidebar:
     st.divider()
     st.header("⚙️ Settings")
     mode = st.selectbox("Response mode", options=list(MODES.keys()), index=0)
+    include_pics = st.checkbox("Explain with pictures (uses image credits)", value=False)
     show_all = st.checkbox("Show all 4 AI answers", value=False)
     max_tokens = st.slider("Max tokens per model", min_value=100, max_value=4000, value=1000, step=100)
     selected_models = st.multiselect(
@@ -247,8 +300,8 @@ async def ask_all(history: list, text: str, image_url: str | None, names: list[s
     return await asyncio.gather(*tasks)
 
 
-# --- Tabs: Multi-AI Chat & Image Generator ---
-tab_chat, tab_image = st.tabs(["💬 Multi-AI Chat & PDF", "🎨 Generate Image"])
+# --- Tabs: Multi-AI Chat & PDF | Generate/Edit/Merge Images ---
+tab_chat, tab_image = st.tabs(["💬 Multi-AI Chat & PDF Editor", "🖼️ Generate / Edit / Merge Photos"])
 
 with tab_chat:
     for idx, turn in enumerate(current_chat["history"]):
@@ -265,7 +318,7 @@ with tab_chat:
                 st.download_button(
                     label="📄 Download Answer as PDF",
                     data=pdf_bytes,
-                    file_name="edited_document.pdf",
+                    file_name="homelessai_answer.pdf",
                     mime="application/pdf",
                     key=f"pdf_dl_{active_id}_{idx}",
                 )
@@ -279,8 +332,8 @@ with tab_chat:
     st.divider()
 
     prompt = st.text_area(
-        "Ask all AIs (supports follow-ups and PDF editing):",
-        placeholder="e.g., Rewrite this uploaded PDF in simpler language...",
+        "Ask all AIs (or give instructions to edit an uploaded PDF):",
+        placeholder="e.g., Explain how a laser diode works with a diagram — OR upload a PDF and say 'Replace 2025 with 2026 and delete page 2'",
         height=100,
     )
     uploaded_file = st.file_uploader(
@@ -291,7 +344,41 @@ with tab_chat:
     if uploaded_file and uploaded_file.type.startswith("image/"):
         st.image(uploaded_file, width=250)
 
-    if st.button("🚀 Ask All Models", type="primary"):
+    col_btn1, col_btn2 = st.columns([1, 1])
+    with col_btn1:
+        ask_clicked = st.button("🚀 Ask All Models", type="primary", use_container_width=True)
+    with col_btn2:
+        edit_pdf_clicked = st.button(
+            "✏️ Edit Uploaded PDF In-Place",
+            use_container_width=True,
+            disabled=(uploaded_file is None or uploaded_file.type != "application/pdf"),
+        )
+
+    if edit_pdf_clicked:
+        if not prompt.strip():
+            st.warning("Type your PDF edit instructions first (e.g., 'Replace X with Y').")
+        elif not api_key:
+            st.error("Add your OPENROUTER_API_KEY first.")
+        else:
+            with st.spinner(f"Applying PDF edits using {judge_model} + PyMuPDF..."):
+                try:
+                    edited_bytes = apply_pdf_edits(
+                        uploaded_file.getvalue(),
+                        prompt.strip(),
+                        sync_client,
+                        MODELS[judge_model],
+                    )
+                    st.success("PDF edited successfully!")
+                    st.download_button(
+                        label="📥 Download Edited PDF",
+                        data=edited_bytes,
+                        file_name=f"edited_{uploaded_file.name}",
+                        mime="application/pdf",
+                    )
+                except Exception as e:
+                    st.error(f"PDF edit failed: {e}")
+
+    if ask_clicked:
         if not prompt.strip() and uploaded_file is None:
             st.warning("Please enter a prompt or upload an image/file.")
         elif not selected_models:
@@ -324,13 +411,24 @@ with tab_chat:
                 with st.container(border=True):
                     st.markdown(f"### ✨ Synthesized Best Answer *(Judge: {judge_model} • Mode: {mode})*")
                     try:
-                        stream = sync_client.chat.completions.create(
-                            model=MODELS[judge_model],
-                            messages=[{"role": "user", "content": judge_prompt}],
-                            max_tokens=max_tokens,
-                            stream=True,
-                        )
-                        best_answer = st.write_stream(stream)
+                        if include_pics:
+                            with st.spinner("Synthesizing answer and generating illustrations..."):
+                                resp = sync_client.chat.completions.create(
+                                    model=MODELS[judge_model],
+                                    messages=[{"role": "user", "content": judge_prompt}],
+                                    extra_body={"tools": [{"type": "openrouter:image_generation"}]},
+                                    max_tokens=max_tokens,
+                                )
+                                best_answer = resp.choices[0].message.content or ""
+                                st.markdown(best_answer)
+                        else:
+                            stream = sync_client.chat.completions.create(
+                                model=MODELS[judge_model],
+                                messages=[{"role": "user", "content": judge_prompt}],
+                                max_tokens=max_tokens,
+                                stream=True,
+                            )
+                            best_answer = st.write_stream(stream)
                     except Exception as e:
                         best_answer = f"**[Synthesis Error]** {e}"
                         st.markdown(best_answer)
@@ -358,34 +456,50 @@ with tab_chat:
             st.rerun()
 
 with tab_image:
-    st.subheader("🎨 Generate an Image")
-    st.caption("Powered by Pollinations AI (`gen.pollinations.ai`). Add `POLLINATIONS_API_KEY` in Streamlit Secrets to enable.")
-    img_prompt = st.text_area(
-        "Describe the image you want to create:",
-        placeholder="e.g., A cute panda coding on a laptop in a glowing neon room, digital art",
-        height=100,
+    st.subheader("🖼️ Generate, Edit, or Merge Photos")
+    st.caption("Uses OpenRouter's Unified Image API (`POST /api/v1/images`) with your existing `OPENROUTER_API_KEY`.")
+
+    edit_model = st.selectbox(
+        "Image model",
+        options=[
+            "meta/muse-image-2",             # ~$0.01/image, supports editing & reference images
+            "bytedance-seed/seedream-5.5",   # ~$0.02/image, up to 10 reference images
+            "google/gemini-3.1-flash-image", # Nano Banana 2
+        ],
     )
-    if st.button("✨ Generate Image", type="primary"):
-        if not img_prompt.strip():
-            st.warning("Please enter an image description first.")
-        elif not pollinations_key:
-            st.error("Add `POLLINATIONS_API_KEY` to your `.env` or Streamlit Cloud Secrets (get a key at enter.pollinations.ai).")
+    ref_photos = st.file_uploader(
+        "Upload 1 or more photos to edit or combine (optional)",
+        type=["png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+    )
+    if ref_photos:
+        st.image(ref_photos, width=160)
+
+    img_instruction = st.text_area(
+        "What should the AI do?",
+        placeholder="e.g., Combine these people into one natural group photo standing together in a park",
+    )
+
+    if st.button("✨ Run Image AI", type="primary"):
+        if not img_instruction.strip():
+            st.warning("Enter your instructions first.")
+        elif not api_key:
+            st.error("Add your OPENROUTER_API_KEY first.")
         else:
-            with st.spinner("Generating your image..."):
+            with st.spinner("Generating / editing image..."):
                 try:
-                    encoded = urllib.parse.quote(img_prompt.strip())
-                    url = f"https://gen.pollinations.ai/image/{encoded}"
-                    headers = {"Authorization": f"Bearer {pollinations_key}"}
-                    resp = requests.get(url, headers=headers, timeout=60)
-                    if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/"):
-                        st.image(resp.content, caption=img_prompt.strip())
-                        st.download_button(
-                            label="📥 Download Image",
-                            data=resp.content,
-                            file_name="homelessai_image.png",
-                            mime="image/png",
-                        )
+                    data = edit_or_merge_images(img_instruction, ref_photos, api_key, edit_model)
+                    item = data["data"][0]
+                    if "url" in item:
+                        img_bytes = requests.get(item["url"], timeout=60).content
                     else:
-                        st.error(f"Image generation failed ({resp.status_code}): {resp.text[:200]}")
+                        img_bytes = base64.b64decode(item["b64_json"])
+                    st.image(img_bytes, caption=img_instruction)
+                    st.download_button(
+                        label="📥 Download Image",
+                        data=img_bytes,
+                        file_name="homelessai_result.png",
+                        mime="image/png",
+                    )
                 except Exception as e:
-                    st.error(f"Error generating image: {e}")
+                    st.error(f"Image error: {e}")
