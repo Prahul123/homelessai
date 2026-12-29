@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 from fpdf import FPDF
 from openai import AsyncOpenAI, OpenAI
 from pypdf import PdfReader
+import io
+from PIL import Image
 
 load_dotenv()
 
