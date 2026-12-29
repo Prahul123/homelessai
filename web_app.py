@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import os
+import uuid
 import streamlit as st
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
@@ -33,10 +34,36 @@ MODELS = {
 
 VISION_MODELS = {"ChatGPT", "Claude", "Gemini"}
 
-if "history" not in st.session_state:
-    st.session_state.history = []
+# --- Multi-Chat Session State Setup ---
+if "chats" not in st.session_state:
+    first_id = str(uuid.uuid4())
+    st.session_state.chats = {first_id: {"title": "New Chat", "history": []}}
+    st.session_state.active_chat_id = first_id
 
+def create_new_chat():
+    new_id = str(uuid.uuid4())
+    st.session_state.chats[new_id] = {"title": "New Chat", "history": []}
+    st.session_state.active_chat_id = new_id
+
+active_id = st.session_state.active_chat_id
+current_chat = st.session_state.chats[active_id]
+
+# --- Sidebar: New Chat, Past Chats, and Settings ---
 with st.sidebar:
+    if st.button("➕ New Chat", type="primary", use_container_width=True):
+        create_new_chat()
+        st.rerun()
+
+    st.subheader("💬 Past Chats")
+    # Show newest chats at the top
+    for chat_id in reversed(list(st.session_state.chats.keys())):
+        chat_data = st.session_state.chats[chat_id]
+        label = f"● {chat_data['title']}" if chat_id == active_id else chat_data["title"]
+        if st.button(label, key=f"chat_{chat_id}", use_container_width=True):
+            st.session_state.active_chat_id = chat_id
+            st.rerun()
+
+    st.divider()
     st.header("⚙️ Settings")
     show_all = st.checkbox("Show all 4 AI answers", value=False)
     max_tokens = st.slider("Max tokens per model", min_value=100, max_value=4000, value=1000, step=100)
@@ -48,10 +75,15 @@ with st.sidebar:
     judge_model = st.selectbox(
         "Synthesizer (Judge) model",
         options=list(MODELS.keys()),
-        index=0,  # Defaults to ChatGPT (gpt-4o-mini) to save credits
+        index=0,
     )
-    if st.button("🗑️ Clear Chat History", use_container_width=True):
-        st.session_state.history = []
+
+    if st.button("🗑️ Delete Current Chat", use_container_width=True):
+        if len(st.session_state.chats) > 1:
+            del st.session_state.chats[active_id]
+            st.session_state.active_chat_id = next(iter(reversed(st.session_state.chats)))
+        else:
+            st.session_state.chats[active_id] = {"title": "New Chat", "history": []}
         st.rerun()
 
     if not api_key:
@@ -148,8 +180,8 @@ async def ask_and_synthesize(
     return results, best_answer
 
 
-# --- Display Chat History ---
-for idx, turn in enumerate(st.session_state.history):
+# --- Display Active Chat History ---
+for idx, turn in enumerate(current_chat["history"]):
     with st.chat_message("user"):
         st.markdown(turn["prompt"])
         if turn.get("file_name"):
@@ -163,7 +195,7 @@ for idx, turn in enumerate(st.session_state.history):
         if show_all:
             st.caption("Individual model answers:")
             for name, reply in turn["results"]:
-                with st.expander(f"🤖 {name}", expanded=(idx == len(st.session_state.history) - 1)):
+                with st.expander(f"🤖 {name}", expanded=(idx == len(current_chat["history"]) - 1)):
                     st.markdown(reply)
 
 st.divider()
@@ -194,7 +226,7 @@ if st.button("🚀 Ask All Models", type="primary"):
         with st.spinner(f"Querying {len(selected_models)} models and synthesizing the best answer..."):
             results, best_answer = asyncio.run(
                 ask_and_synthesize(
-                    st.session_state.history,
+                    current_chat["history"],
                     full_text,
                     image_url,
                     selected_models,
@@ -203,8 +235,14 @@ if st.button("🚀 Ask All Models", type="primary"):
                 )
             )
 
-        st.session_state.history.append({
-            "prompt": prompt.strip() or f"Analyze attached file: {uploaded_file.name}",
+        # Auto-name the chat from the first message
+        display_prompt = prompt.strip() or f"Analyze: {uploaded_file.name}"
+        if not current_chat["history"]:
+            short_title = " ".join(display_prompt.split()[:5])
+            current_chat["title"] = short_title + ("..." if len(display_prompt.split()) > 5 else "")
+
+        current_chat["history"].append({
+            "prompt": display_prompt,
             "file_name": uploaded_file.name if uploaded_file else None,
             "results": results,
             "synthesis": best_answer,
