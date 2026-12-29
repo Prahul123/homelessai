@@ -10,7 +10,7 @@ load_dotenv()
 
 st.set_page_config(page_title="homelessai", page_icon="🐼", layout="wide")
 st.title("🐼 homelessai")
-st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously in one place.")
+st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously — get one synthesized best answer.")
 
 api_key = os.getenv("OPENROUTER_API_KEY")
 if not api_key:
@@ -33,12 +33,12 @@ MODELS = {
 
 VISION_MODELS = {"ChatGPT", "Claude", "Gemini"}
 
-# Initialize chat history in session state
 if "history" not in st.session_state:
     st.session_state.history = []
 
 with st.sidebar:
     st.header("⚙️ Settings")
+    show_all = st.checkbox("Show all 4 AI answers", value=False)
     max_tokens = st.slider("Max tokens per model", min_value=100, max_value=4000, value=1000, step=100)
     selected_models = st.multiselect(
         "Models to query",
@@ -82,7 +82,6 @@ def build_payload(prompt_text: str, file_obj):
 
 def build_messages_for_model(name: str, history: list, current_text: str, image_url: str | None):
     messages = []
-    # Include previous turns as text context so follow-ups work seamlessly
     for turn in history:
         messages.append({"role": "user", "content": turn["prompt"]})
         prev_replies = dict(turn["results"])
@@ -117,16 +116,21 @@ async def ask_model(name: str, model_id: str, history: list, text: str, image_ur
         return name, f"**[Error]** {e}"
 
 
-async def ask_all(history: list, text: str, image_url: str | None, names: list[str], max_tok: int):
+async def ask_and_synthesize(
+    history: list,
+    text: str,
+    image_url: str | None,
+    names: list[str],
+    judge_name: str,
+    max_tok: int,
+):
     tasks = [ask_model(name, MODELS[name], history, text, image_url, max_tok) for name in names]
-    return await asyncio.gather(*tasks)
+    results = await asyncio.gather(*tasks)
 
-
-async def synthesize_answers(prompt_text: str, results: list, judge_name: str, max_tok: int):
     combined = "\n\n".join([f"### {name}\n{reply}" for name, reply in results])
     judge_prompt = (
         f"You are an expert editor and synthesizer. A user asked:\n\n"
-        f'"{prompt_text}"\n\n'
+        f'"{text}"\n\n'
         f"Here are the answers from multiple AI models:\n\n{combined}\n\n"
         "Combine the strongest points from all answers, fix any errors or contradictions, "
         "and produce one clear, accurate, well-structured best answer."
@@ -137,12 +141,14 @@ async def synthesize_answers(prompt_text: str, results: list, judge_name: str, m
             messages=[{"role": "user", "content": judge_prompt}],
             max_tokens=max_tok,
         )
-        return response.choices[0].message.content
+        best_answer = response.choices[0].message.content
     except Exception as e:
-        return f"**[Synthesis Error]** {e}"
+        best_answer = f"**[Synthesis Error]** {e}"
+
+    return results, best_answer
 
 
-# --- Display Existing Chat History ---
+# --- Display Chat History ---
 for idx, turn in enumerate(st.session_state.history):
     with st.chat_message("user"):
         st.markdown(turn["prompt"])
@@ -150,23 +156,15 @@ for idx, turn in enumerate(st.session_state.history):
             st.caption(f"📎 Attached: {turn['file_name']}")
 
     with st.chat_message("assistant"):
-        for name, reply in turn["results"]:
-            with st.expander(f"🤖 {name}", expanded=(idx == len(st.session_state.history) - 1)):
-                st.markdown(reply)
+        with st.container(border=True):
+            st.markdown(f"### ✨ Synthesized Best Answer *(Judge: {turn['judge']})*")
+            st.markdown(turn["synthesis"])
 
-        if turn.get("synthesis"):
-            with st.container(border=True):
-                st.markdown(f"### ✨ Best Answer (Synthesized by {turn['judge']})")
-                st.markdown(turn["synthesis"])
-        else:
-            if st.button("✨ Synthesize Best Answer", key=f"synth_{idx}"):
-                with st.spinner(f"Combining answers using {judge_model}..."):
-                    best = asyncio.run(
-                        synthesize_answers(turn["prompt"], turn["results"], judge_model, max_tokens)
-                    )
-                st.session_state.history[idx]["synthesis"] = best
-                st.session_state.history[idx]["judge"] = judge_model
-                st.rerun()
+        if show_all:
+            st.caption("Individual model answers:")
+            for name, reply in turn["results"]:
+                with st.expander(f"🤖 {name}", expanded=(idx == len(st.session_state.history) - 1)):
+                    st.markdown(reply)
 
 st.divider()
 
@@ -193,16 +191,23 @@ if st.button("🚀 Ask All Models", type="primary"):
         st.error("Add your OPENROUTER_API_KEY first.")
     else:
         full_text, image_url = build_payload(prompt, uploaded_file)
-        with st.spinner(f"Querying {len(selected_models)} AI models simultaneously..."):
-            results = asyncio.run(
-                ask_all(st.session_state.history, full_text, image_url, selected_models, max_tokens)
+        with st.spinner(f"Querying {len(selected_models)} models and synthesizing the best answer..."):
+            results, best_answer = asyncio.run(
+                ask_and_synthesize(
+                    st.session_state.history,
+                    full_text,
+                    image_url,
+                    selected_models,
+                    judge_model,
+                    max_tokens,
+                )
             )
 
         st.session_state.history.append({
             "prompt": prompt.strip() or f"Analyze attached file: {uploaded_file.name}",
             "file_name": uploaded_file.name if uploaded_file else None,
             "results": results,
-            "synthesis": None,
-            "judge": None,
+            "synthesis": best_answer,
+            "judge": judge_model,
         })
         st.rerun()
