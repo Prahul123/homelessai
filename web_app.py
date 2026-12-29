@@ -13,6 +13,8 @@ from openai import AsyncOpenAI, OpenAI
 from pypdf import PdfReader
 import io
 from PIL import Image
+import urllib.parse
+from PIL import ImageEnhance, ImageFilter
 
 load_dotenv()
 
@@ -503,45 +505,65 @@ with tab_chat:
             st.rerun()
 
 with tab_image:
-    st.subheader("🖼️ Generate, Edit, or Merge Photos")
-    st.caption("Uses OpenRouter's Unified Image API (`POST /api/v1/images`) with your existing `OPENROUTER_API_KEY`.")
-
-    edit_model = st.selectbox(
-        "Image model",
-        options=[
-            "meta/muse-image-2",             # ~$0.01/image, supports editing & reference images
-            "bytedance-seed/seedream-5.5",   # ~$0.02/image, up to 10 reference images
-            "google/gemini-3.1-flash-image", # Nano Banana 2
-        ],
+    st.subheader("🎨 Generate an Image (Free via Pollinations)")
+    img_prompt = st.text_area(
+        "Describe the image you want to create:",
+        placeholder="e.g., A cute panda coding on a laptop in a neon room, digital art",
+        height=90,
     )
-    ref_photos = st.file_uploader(
-        "Upload 1 or more photos to edit or combine (optional)",
-        type=["png", "jpg", "jpeg", "webp"],
-        accept_multiple_files=True,
-    )
-    if ref_photos:
-        st.image(ref_photos, width=160)
-
-    img_instruction = st.text_area(
-        "What should the AI do?",
-        placeholder="e.g., Combine these people into one natural group photo standing together in a park",
-    )
-
-    if st.button("✨ Run Image AI", type="primary"):
-        if not img_instruction.strip():
-            st.warning("Enter your instructions first.")
-        elif not api_key:
-            st.error("Add your OPENROUTER_API_KEY first.")
+    if st.button("✨ Generate Image", type="primary"):
+        if not img_prompt.strip():
+            st.warning("Enter an image description first.")
+        elif not pollinations_key:
+            st.error("Add POLLINATIONS_API_KEY to Streamlit Secrets (get a free key at enter.pollinations.ai).")
         else:
-            with st.spinner("Generating / editing image..."):
+            with st.spinner("Generating image..."):
                 try:
-                    img_bytes = edit_or_merge_images(img_instruction, ref_photos, api_key, edit_model)
-                    st.image(img_bytes, caption=img_instruction)
-                    st.download_button(
-                        label="📥 Download Image",
-                        data=img_bytes,
-                        file_name="homelessai_result.png",
-                        mime="image/png",
-                    )
+                    encoded = urllib.parse.quote(img_prompt.strip())
+                    url = f"https://gen.pollinations.ai/image/{encoded}"
+                    resp = requests.get(url, headers={"Authorization": f"Bearer {pollinations_key}"}, timeout=60)
+                    if resp.ok and resp.headers.get("content-type", "").startswith("image/"):
+                        st.image(resp.content, caption=img_prompt.strip())
+                        st.download_button(
+                            "📥 Download Image",
+                            data=resp.content,
+                            file_name="homelessai_image.png",
+                            mime="image/png",
+                        )
+                    else:
+                        st.error(f"Image generation failed ({resp.status_code}): {resp.text[:200]}")
                 except Exception as e:
                     st.error(f"Image error: {e}")
+
+    st.divider()
+    st.subheader("✂️ Quick Photo Editor (100% Free, No API)")
+    edit_file = st.file_uploader("Upload a photo to edit", type=["png", "jpg", "jpeg", "webp"], key="quick_edit")
+    if edit_file:
+        img = Image.open(edit_file).convert("RGB")
+        col_a, col_b = st.columns(2)
+        with col_a:
+            brightness = st.slider("Brightness", 0.2, 2.0, 1.0, 0.1)
+            contrast = st.slider("Contrast", 0.2, 2.0, 1.0, 0.1)
+            make_bw = st.checkbox("Black & White")
+            apply_blur = st.checkbox("Blur")
+            rotate_deg = st.selectbox("Rotate", [0, 90, 180, 270])
+
+        edited = ImageEnhance.Brightness(img).enhance(brightness)
+        edited = ImageEnhance.Contrast(edited).enhance(contrast)
+        if make_bw:
+            edited = edited.convert("L")
+        if apply_blur:
+            edited = edited.filter(ImageFilter.BLUR)
+        if rotate_deg:
+            edited = edited.rotate(-rotate_deg, expand=True)
+
+        with col_b:
+            st.image(edited, caption="Edited Photo")
+            buf = io.BytesIO()
+            edited.save(buf, format="PNG")
+            st.download_button(
+                "📥 Download Edited Photo",
+                data=buf.getvalue(),
+                file_name="edited_photo.png",
+                mime="image/png",
+            )
