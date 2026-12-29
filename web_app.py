@@ -2,28 +2,34 @@ import asyncio
 import base64
 import json
 import os
+import urllib.parse
 import uuid
 from pathlib import Path
+import requests
 import streamlit as st
 from dotenv import load_dotenv
+from fpdf import FPDF
 from openai import AsyncOpenAI, OpenAI
 from pypdf import PdfReader
-from fpdf import FPDF
 
 load_dotenv()
 
 st.set_page_config(page_title="homelessai", page_icon="🐼", layout="wide")
 st.title("🐼 homelessai")
-st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously — get one synthesized best answer.")
+st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously — get one synthesized best answer, export PDFs, and generate images.")
 
-api_key = os.getenv("OPENROUTER_API_KEY")
-if not api_key:
-    try:
-        api_key = st.secrets.get("OPENROUTER_API_KEY")
-    except Exception:
-        api_key = None
+def get_secret(name: str) -> str | None:
+    val = os.getenv(name)
+    if not val:
+        try:
+            val = st.secrets.get(name)
+        except Exception:
+            val = None
+    return val
 
-# Async client for parallel model queries + Sync client for live streaming synthesis
+api_key = get_secret("OPENROUTER_API_KEY")
+pollinations_key = get_secret("POLLINATIONS_API_KEY")
+
 async_client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=api_key,
@@ -71,6 +77,20 @@ def save_chats(chats: dict):
         pass
 
 
+def text_to_pdf_bytes(title: str, text: str) -> bytes:
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 14)
+    safe_title = title.encode("latin-1", "replace").decode("latin-1")
+    pdf.cell(0, 10, safe_title, new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+    pdf.set_font("Helvetica", "", 11)
+    safe_text = text.encode("latin-1", "replace").decode("latin-1")
+    pdf.multi_cell(0, 7, safe_text)
+    return bytes(pdf.output())
+
+
 def export_chat_markdown(chat_data: dict, include_individual: bool) -> str:
     lines = [f"# {chat_data['title']}", ""]
     for idx, turn in enumerate(chat_data["history"], start=1):
@@ -92,18 +112,8 @@ def export_chat_markdown(chat_data: dict, include_individual: bool) -> str:
         lines.append("")
     return "\n".join(lines)
 
-def text_to_pdf_bytes(title: str, text: str) -> bytes:
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 14)
-    pdf.cell(0, 10, title.encode("latin-1", "replace").decode("latin-1"), ln=True)
-    pdf.ln(4)
-    pdf.set_font("Helvetica", "", 11)
-    safe_text = text.encode("latin-1", "replace").decode("latin-1")
-    pdf.multi_cell(0, 7, safe_text)
-    return bytes(pdf.output())
-# --- Multi-Chat State Setup (Backed by JSON file) ---
+
+# --- Multi-Chat State Setup ---
 if "chats" not in st.session_state:
     st.session_state.chats = load_chats()
 if "active_chat_id" not in st.session_state or st.session_state.active_chat_id not in st.session_state.chats:
@@ -120,7 +130,7 @@ def create_new_chat():
 active_id = st.session_state.active_chat_id
 current_chat = st.session_state.chats[active_id]
 
-# --- Sidebar: New Chat, Past Chats, Export, Settings ---
+# --- Sidebar ---
 with st.sidebar:
     if st.button("➕ New Chat", type="primary", use_container_width=True):
         create_new_chat()
@@ -150,7 +160,6 @@ with st.sidebar:
         index=0,
     )
 
-    # Export current chat as Markdown
     if current_chat["history"]:
         md_export = export_chat_markdown(current_chat, include_individual=show_all)
         safe_name = "".join(c if c.isalnum() or c in "-_ " else "" for c in current_chat["title"]).strip() or "chat"
@@ -238,104 +247,145 @@ async def ask_all(history: list, text: str, image_url: str | None, names: list[s
     return await asyncio.gather(*tasks)
 
 
-# --- Display Active Chat History ---
-for idx, turn in enumerate(current_chat["history"]):
-    with st.chat_message("user"):
-        st.markdown(turn["prompt"])
-        if turn.get("file_name"):
-            st.caption(f"📎 Attached: {turn['file_name']}")
+# --- Tabs: Multi-AI Chat & Image Generator ---
+tab_chat, tab_image = st.tabs(["💬 Multi-AI Chat & PDF", "🎨 Generate Image"])
 
-    with st.chat_message("assistant"):
-        with st.container(border=True):
-            st.markdown(f"### ✨ Synthesized Best Answer *(Judge: {turn['judge']} • Mode: {turn.get('mode', 'General')})*")
-            st.markdown(turn["synthesis"])
-
-        if show_all:
-            st.caption("Individual model answers:")
-            for name, reply in turn["results"]:
-                with st.expander(f"🤖 {name}", expanded=(idx == len(current_chat["history"]) - 1)):
-                    st.markdown(reply)
-
-st.divider()
-
-# --- New Prompt & File Uploader ---
-prompt = st.text_area(
-    "Ask all AIs (supports follow-up questions):",
-    placeholder="e.g., Explain recursion in 2 simple sentences...",
-    height=100,
-)
-uploaded_file = st.file_uploader(
-    "Upload an image or file (optional)",
-    type=["png", "jpg", "jpeg", "webp", "txt", "py", "md", "csv", "pdf"],
-)
-
-if uploaded_file and uploaded_file.type.startswith("image/"):
-    st.image(uploaded_file, width=250)
-
-if st.button("🚀 Ask All Models", type="primary"):
-    if not prompt.strip() and uploaded_file is None:
-        st.warning("Please enter a prompt or upload an image/file.")
-    elif not selected_models:
-        st.warning("Select at least one model in the sidebar.")
-    elif not api_key:
-        st.error("Add your OPENROUTER_API_KEY first.")
-    else:
-        full_text, image_url = build_payload(prompt, uploaded_file)
-        display_prompt = prompt.strip() or f"Analyze: {uploaded_file.name}"
-
+with tab_chat:
+    for idx, turn in enumerate(current_chat["history"]):
         with st.chat_message("user"):
-            st.markdown(display_prompt)
-            if uploaded_file:
-                st.caption(f"📎 Attached: {uploaded_file.name}")
+            st.markdown(turn["prompt"])
+            if turn.get("file_name"):
+                st.caption(f"📎 Attached: {turn['file_name']}")
 
-        with st.spinner(f"Querying {len(selected_models)} models in parallel..."):
-            results = asyncio.run(
-                ask_all(current_chat["history"], full_text, image_url, selected_models, max_tokens)
-            )
-
-        combined = "\n\n".join([f"### {name}\n{reply}" for name, reply in results])
-        judge_prompt = (
-            f"You are an expert editor and synthesizer. A user asked:\n\n"
-            f'"{full_text}"\n\n'
-            f"Here are the answers from multiple AI models:\n\n{combined}\n\n"
-            f"Instructions ({mode} mode): {MODES[mode]}"
-        )
-
-        # Stream the synthesized best answer word-by-word
         with st.chat_message("assistant"):
             with st.container(border=True):
-                st.markdown(f"### ✨ Synthesized Best Answer *(Judge: {judge_model} • Mode: {mode})*")
-                try:
-                    stream = sync_client.chat.completions.create(
-                        model=MODELS[judge_model],
-                        messages=[{"role": "user", "content": judge_prompt}],
-                        max_tokens=max_tokens,
-                        stream=True,
-                    )
-                    best_answer = st.write_stream(stream)
-                except Exception as e:
-                    best_answer = f"**[Synthesis Error]** {e}"
-                    st.markdown(best_answer)
+                st.markdown(f"### ✨ Synthesized Best Answer *(Judge: {turn['judge']} • Mode: {turn.get('mode', 'General')})*")
+                st.markdown(turn["synthesis"])
+                pdf_bytes = text_to_pdf_bytes(current_chat["title"], turn["synthesis"])
+                st.download_button(
+                    label="📄 Download Answer as PDF",
+                    data=pdf_bytes,
+                    file_name="edited_document.pdf",
+                    mime="application/pdf",
+                    key=f"pdf_dl_{active_id}_{idx}",
+                )
 
             if show_all:
                 st.caption("Individual model answers:")
-                for name, reply in results:
-                    with st.expander(f"🤖 {name}", expanded=True):
+                for name, reply in turn["results"]:
+                    with st.expander(f"🤖 {name}", expanded=(idx == len(current_chat["history"]) - 1)):
                         st.markdown(reply)
 
-        # Auto-title new chats and persist to chats_history.json
-        if not current_chat["history"]:
-            words = display_prompt.split()
-            short_title = " ".join(words[:5])
-            current_chat["title"] = short_title + ("..." if len(words) > 5 else "")
+    st.divider()
 
-        current_chat["history"].append({
-            "prompt": display_prompt,
-            "file_name": uploaded_file.name if uploaded_file else None,
-            "results": results,
-            "synthesis": best_answer,
-            "judge": judge_model,
-            "mode": mode,
-        })
-        save_chats(st.session_state.chats)
-        st.rerun()
+    prompt = st.text_area(
+        "Ask all AIs (supports follow-ups and PDF editing):",
+        placeholder="e.g., Rewrite this uploaded PDF in simpler language...",
+        height=100,
+    )
+    uploaded_file = st.file_uploader(
+        "Upload an image or file (optional)",
+        type=["png", "jpg", "jpeg", "webp", "txt", "py", "md", "csv", "pdf"],
+    )
+
+    if uploaded_file and uploaded_file.type.startswith("image/"):
+        st.image(uploaded_file, width=250)
+
+    if st.button("🚀 Ask All Models", type="primary"):
+        if not prompt.strip() and uploaded_file is None:
+            st.warning("Please enter a prompt or upload an image/file.")
+        elif not selected_models:
+            st.warning("Select at least one model in the sidebar.")
+        elif not api_key:
+            st.error("Add your OPENROUTER_API_KEY first.")
+        else:
+            full_text, image_url = build_payload(prompt, uploaded_file)
+            display_prompt = prompt.strip() or f"Analyze: {uploaded_file.name}"
+
+            with st.chat_message("user"):
+                st.markdown(display_prompt)
+                if uploaded_file:
+                    st.caption(f"📎 Attached: {uploaded_file.name}")
+
+            with st.spinner(f"Querying {len(selected_models)} models in parallel..."):
+                results = asyncio.run(
+                    ask_all(current_chat["history"], full_text, image_url, selected_models, max_tokens)
+                )
+
+            combined = "\n\n".join([f"### {name}\n{reply}" for name, reply in results])
+            judge_prompt = (
+                f"You are an expert editor and synthesizer. A user asked:\n\n"
+                f'"{full_text}"\n\n'
+                f"Here are the answers from multiple AI models:\n\n{combined}\n\n"
+                f"Instructions ({mode} mode): {MODES[mode]}"
+            )
+
+            with st.chat_message("assistant"):
+                with st.container(border=True):
+                    st.markdown(f"### ✨ Synthesized Best Answer *(Judge: {judge_model} • Mode: {mode})*")
+                    try:
+                        stream = sync_client.chat.completions.create(
+                            model=MODELS[judge_model],
+                            messages=[{"role": "user", "content": judge_prompt}],
+                            max_tokens=max_tokens,
+                            stream=True,
+                        )
+                        best_answer = st.write_stream(stream)
+                    except Exception as e:
+                        best_answer = f"**[Synthesis Error]** {e}"
+                        st.markdown(best_answer)
+
+                if show_all:
+                    st.caption("Individual model answers:")
+                    for name, reply in results:
+                        with st.expander(f"🤖 {name}", expanded=True):
+                            st.markdown(reply)
+
+            if not current_chat["history"]:
+                words = display_prompt.split()
+                short_title = " ".join(words[:5])
+                current_chat["title"] = short_title + ("..." if len(words) > 5 else "")
+
+            current_chat["history"].append({
+                "prompt": display_prompt,
+                "file_name": uploaded_file.name if uploaded_file else None,
+                "results": results,
+                "synthesis": best_answer,
+                "judge": judge_model,
+                "mode": mode,
+            })
+            save_chats(st.session_state.chats)
+            st.rerun()
+
+with tab_image:
+    st.subheader("🎨 Generate an Image")
+    st.caption("Powered by Pollinations AI (`gen.pollinations.ai`). Add `POLLINATIONS_API_KEY` in Streamlit Secrets to enable.")
+    img_prompt = st.text_area(
+        "Describe the image you want to create:",
+        placeholder="e.g., A cute panda coding on a laptop in a glowing neon room, digital art",
+        height=100,
+    )
+    if st.button("✨ Generate Image", type="primary"):
+        if not img_prompt.strip():
+            st.warning("Please enter an image description first.")
+        elif not pollinations_key:
+            st.error("Add `POLLINATIONS_API_KEY` to your `.env` or Streamlit Cloud Secrets (get a key at enter.pollinations.ai).")
+        else:
+            with st.spinner("Generating your image..."):
+                try:
+                    encoded = urllib.parse.quote(img_prompt.strip())
+                    url = f"https://gen.pollinations.ai/image/{encoded}"
+                    headers = {"Authorization": f"Bearer {pollinations_key}"}
+                    resp = requests.get(url, headers=headers, timeout=60)
+                    if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/"):
+                        st.image(resp.content, caption=img_prompt.strip())
+                        st.download_button(
+                            label="📥 Download Image",
+                            data=resp.content,
+                            file_name="homelessai_image.png",
+                            mime="image/png",
+                        )
+                    else:
+                        st.error(f"Image generation failed ({resp.status_code}): {resp.text[:200]}")
+                except Exception as e:
+                    st.error(f"Error generating image: {e}")
