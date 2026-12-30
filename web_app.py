@@ -502,13 +502,14 @@ with tab_image:
             with st.spinner("Generating your image..."):
                 try:
                     encoded = urllib.parse.quote(final_prompt, safe="")
-                    url = (
-                        f"[https://gen.pollinations.ai/image/](https://gen.pollinations.ai/image/){encoded}"
-                        f"?model={urllib.parse.quote(img_model, safe='')}"
-                        f"&width={width}&height={height}"
-                    )
+                    url = f"https://gen.pollinations.ai/image/{encoded}".strip()
                     resp = requests.get(
                         url,
+                        params={
+                            "model": img_model,
+                            "width": width,
+                            "height": height,
+                        },
                         headers={"Authorization": f"Bearer {pollinations_key}"},
                         timeout=90,
                     )
