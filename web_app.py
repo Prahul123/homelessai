@@ -5,7 +5,6 @@ import os
 import re
 import urllib.parse
 import uuid
-from pathlib import Path
 import fitz  # PyMuPDF
 import requests
 import streamlit as st
@@ -17,6 +16,9 @@ from supabase import create_client, Client
 
 load_dotenv()
 
+st.set_page_config(page_title="homelessai", page_icon="🐼", layout="wide")
+
+
 @st.cache_resource
 def get_supabase() -> Client:
     return create_client(
@@ -24,39 +26,14 @@ def get_supabase() -> Client:
         st.secrets["SUPABASE_KEY"]
     )
 
+
 supabase = get_supabase()
 
-def save_message(session_id: str, role: str, content: str, model: str = None):
-    supabase.table("chats").insert({
-        "session_id": session_id,
-        "role": role,
-        "content": content,
-        "model": model
-    }).execute()
-
-def load_chat_history(session_id: str):
-    res = (
-        supabase.table("chats")
-        .select("role, content, model, created_at")
-        .eq("session_id", session_id)
-        .order("created_at", desc=False)
-        .execute()
-    )
-    return res.data
-
-def list_sessions():
-    res = (
-        supabase.table("chats")
-        .select("session_id")
-        .order("created_at", desc=True)
-        .execute()
-    )
-    return list(dict.fromkeys(row["session_id"] for row in res.data))
 
 def delete_session(session_id: str):
     supabase.table("chats").delete().eq("session_id", session_id).execute()
 
-st.set_page_config(page_title="homelessai", page_icon="🐼", layout="wide")
+
 st.title("🐼 homelessai")
 st.caption("Ask ChatGPT, Claude, Gemini, and DeepSeek simultaneously — synthesize answers, attach related pictures on request, edit PDFs, and generate AI images.")
 
@@ -105,26 +82,55 @@ MODES = {
     "Short & Direct": "Give the single most accurate answer in as few words as possible. No filler, no long intros—just the direct answer.",
 }
 
-CHATS_FILE = Path("chats_history.json")
-
 
 def load_chats() -> dict:
-    if CHATS_FILE.exists():
-        try:
-            data = json.loads(CHATS_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data:
-                return data
-        except Exception:
-            pass
+    try:
+        res = (
+            supabase.table("chats")
+            .select("session_id, content")
+            .eq("role", "session_json")
+            .order("created_at", desc=False)
+            .execute()
+        )
+        chats = {}
+        for row in res.data:
+            chats[row["session_id"]] = json.loads(row["content"])
+        if chats:
+            return chats
+    except Exception as e:
+        st.warning(f"Could not load chats from Supabase: {e}")
+
     first_id = str(uuid.uuid4())
     return {first_id: {"title": "New Chat", "history": []}}
 
 
 def save_chats(chats: dict):
     try:
-        CHATS_FILE.write_text(json.dumps(chats, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        for session_id, chat_data in chats.items():
+            # Skip empty "New Chat" sessions so the table stays clean
+            if not chat_data.get("history"):
+                continue
+            payload = json.dumps(chat_data, ensure_ascii=False)
+            existing = (
+                supabase.table("chats")
+                .select("id")
+                .eq("session_id", session_id)
+                .eq("role", "session_json")
+                .execute()
+            )
+            if existing.data:
+                supabase.table("chats").update({
+                    "content": payload,
+                }).eq("id", existing.data[0]["id"]).execute()
+            else:
+                supabase.table("chats").insert({
+                    "session_id": session_id,
+                    "role": "session_json",
+                    "content": payload,
+                    "model": "homelessai",
+                }).execute()
+    except Exception as e:
+        st.error(f"Could not save chats to Supabase: {e}")
 
 
 def text_to_pdf_bytes(title: str, text: str) -> bytes:
@@ -326,12 +332,15 @@ with st.sidebar:
         )
 
     if st.button("🗑️ Delete Current Chat", width="stretch"):
+        try:
+            delete_session(active_id)
+        except Exception:
+            pass
         if len(st.session_state.chats) > 1:
             del st.session_state.chats[active_id]
             st.session_state.active_chat_id = next(iter(reversed(st.session_state.chats)))
         else:
             st.session_state.chats[active_id] = {"title": "New Chat", "history": []}
-        save_chats(st.session_state.chats)
         st.rerun()
 
     if not api_key:
