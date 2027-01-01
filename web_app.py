@@ -13,8 +13,48 @@ from dotenv import load_dotenv
 from fpdf import FPDF
 from openai import AsyncOpenAI, OpenAI
 from pypdf import PdfReader
+from supabase import create_client, Client
 
 load_dotenv()
+
+@st.cache_resource
+def get_supabase() -> Client:
+    return create_client(
+        st.secrets["SUPABASE_URL"],
+        st.secrets["SUPABASE_KEY"]
+    )
+
+supabase = get_supabase()
+
+def save_message(session_id: str, role: str, content: str, model: str = None):
+    supabase.table("chats").insert({
+        "session_id": session_id,
+        "role": role,
+        "content": content,
+        "model": model
+    }).execute()
+
+def load_chat_history(session_id: str):
+    res = (
+        supabase.table("chats")
+        .select("role, content, model, created_at")
+        .eq("session_id", session_id)
+        .order("created_at", desc=False)
+        .execute()
+    )
+    return res.data
+
+def list_sessions():
+    res = (
+        supabase.table("chats")
+        .select("session_id")
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return list(dict.fromkeys(row["session_id"] for row in res.data))
+
+def delete_session(session_id: str):
+    supabase.table("chats").delete().eq("session_id", session_id).execute()
 
 st.set_page_config(page_title="homelessai", page_icon="🐼", layout="wide")
 st.title("🐼 homelessai")
